@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import tempfile
 
-from triton.backends.compiler import BaseBackend
+from triton.backends.compiler import BaseBackend, Language
 from triton.runtime.cache import get_dump_manager
 from triton._C.libtriton import ir, passes
 from .driver import NPUUtils
@@ -283,6 +283,21 @@ def make_ttir(mod, metadata, opt):
     return mod
 
 
+def make_gluon_ttgir(mod, metadata, opt):
+    pm = ir.pass_manager(mod.context)
+    pm.enable_debug()
+    passes.gluon.add_inliner(pm)
+    passes.gluon.add_infer_coalesced_encodings(pm)
+    passes.gluon.add_resolve_auto_encodings(pm)
+    passes.gluon.add_canonicalizer(pm)
+    passes.common.add_sccp(pm)
+    passes.ttir.add_loop_aware_cse(pm)
+    passes.gluon.add_canonicalizer(pm)
+    pm.run(mod, 'ascend_gluon_ttgir')
+    metadata['triton_input_kind'] = 'ttgir'
+    return mod
+
+
 @dataclass(frozen=True)
 class AscendOptions:
     arch: str
@@ -375,13 +390,16 @@ def ttir_to_npubin(mod, metadata, opt):
         debug_hash)) if opt.debug else tempfile.TemporaryDirectory()
     with workspace as tmpdir:
         # prepare input
-        src_path = os.path.join(tmpdir, "kernel.ttir.mlir")
+        input_kind = metadata.get('triton_input_kind', 'ttir')
+        src_path = os.path.join(tmpdir, f"kernel.{input_kind}.mlir")
         Path(src_path).write_text(ttir_code)
         # prepare output
         bin_file = os.path.join(tmpdir, "kernel")
         bin_path = os.path.join(tmpdir, "kernel.o")
         # build compile options
         _compile_option_list = get_common_bishengir_compile_options(metadata)
+        if input_kind == 'ttgir':
+            _compile_option_list += ['--triton-input-kind=ttgir']
         if opt.is_pure_simt:
             if _is_ascend_sanitizer_enabled():
                 _compile_option_list += ["--enable-sanitizer=true"]
@@ -522,8 +540,17 @@ class AscendBackend(BaseBackend):
             Path(__file__).read_bytes() + utils_source + path.encode() +
             version).hexdigest()
 
+    def get_target_name(self, options):
+        # Match BiShengIR's existing SIMT layout target; --target selects the NPU.
+        return 'cuda:80'
+
     def add_stages(self, stages, options, language):
-        stages['ttir'] = lambda src, metadata: make_ttir(
-            src, metadata, options)
+        if language == Language.GLUON:
+            stages['glir'] = lambda src, metadata: src
+            stages['ttgir'] = lambda src, metadata: make_gluon_ttgir(
+                src, metadata, options)
+        else:
+            stages['ttir'] = lambda src, metadata: make_ttir(
+                src, metadata, options)
         stages['npubin'] = lambda src, metadata: ttir_to_npubin(
             src, metadata, options)

@@ -14,11 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import common
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib
+import tomllib
 
 VALID_STATUS = {"experimental", "stable"}
 TRITON_PREFIX = "triton-"

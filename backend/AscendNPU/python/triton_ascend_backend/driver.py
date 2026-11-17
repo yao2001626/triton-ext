@@ -113,6 +113,10 @@ class NPUUtils(object):
         # CANN reports no thread limit here; upstream treats zero as a limit.
         return module, function, registers, spills, max_threads or 0x7fffffff
 
+    def unload_module(self, module):
+        # Keep CANN registrations alive for queued launches that retain the function handle.
+        pass
+
     def _get_npu_device_limit_form_env(self) -> tuple[int, int]:
         """Read and validate the NPU_DEVICE_LIMIT env var, return the capped AICore and AIVector counts.
 

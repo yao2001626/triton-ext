@@ -23,37 +23,19 @@
  */
 #include "ProgramGridTransform.h"
 #include "mlir/IR/OpDefinition.h"
-#include "pybind11/pybind11.h"
-#include <optional>
+#include "nanobind/nanobind.h"
+#include <stdexcept>
 
-namespace py = pybind11;
+namespace py = nanobind;
 using namespace mlir;
 
-namespace pybind11::detail {
-template <> struct type_caster<OpState> : type_caster_base<OpState> {
-  struct View : OpState {
-    explicit View(Operation *op) : OpState(op) {}
-  };
-  std::optional<View> view;
-
-  bool load(handle src, bool) {
-    // Upstream registers OpState module-locally; Operation casts cross modules.
-    if (!py::hasattr(src, "get_operation"))
-      return false;
-    view.emplace(src.attr("get_operation")().cast<Operation *>());
-    value = &*view;
-    return true;
-  }
-};
-} // namespace pybind11::detail
-
-PYBIND11_MODULE(_ascend_ir, m) {
-  m.def("get_int_attr", [](OpState &op, std::string &name) -> py::object {
+NB_MODULE(_ascend_ir, m) {
+  m.def("get_int_attr", [](OpState &op, const char *name) -> py::object {
     auto ret = op->getAttrOfType<IntegerAttr>(name);
     if (!ret) {
       return py::none();
     }
-    return py::cast(ret.getInt());
+    return py::int_(ret.getInt());
   });
   m.def("get_program_grid_transforms", [](OpState &op) -> py::object {
     Attribute attribute =
@@ -96,5 +78,5 @@ PYBIND11_MODULE(_ascend_ir, m) {
     return std::move(result);
   });
   m.def("remove_attr",
-        [](OpState &op, std::string &name) -> void { op->removeAttr(name); });
+        [](OpState &op, const char *name) { op->removeAttr(name); });
 }
