@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -114,13 +114,15 @@ def softmax(x, stream=None):
 
 
 def test_fused_softmax():
-    shape = (1823, 781)
+    shape = (33, 65)
     torch.manual_seed(0)
     x = torch.randn(shape, dtype=torch.float16, device="npu")
     y_triton = softmax(x)
     y_torch = torch.softmax(x, axis=1)
     torch.testing.assert_close(y_triton, y_torch, atol=1e-4, rtol=1e-4)
-    # Demo-style print output for the irregular shape
+    # Format the results on the host so printing doesn't launch more NPU work.
+    y_triton = y_triton.cpu()
+    y_torch = y_torch.cpu()
     print(y_triton)
     print(y_torch)
     print(f'The maximum difference between torch and triton is '

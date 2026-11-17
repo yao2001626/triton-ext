@@ -32,6 +32,8 @@ import tempfile
 from types import MappingProxyType
 
 from . import knobs
+from triton.backends.driver import decompose_descriptor as make_tensordesc_arg
+from triton.backends.driver import expand_signature
 from triton.runtime.cache import get_cache_manager, get_dump_manager
 from . import utils
 from .program_grid import (ProgramGridContractError, get_persistent_transform,
@@ -238,18 +240,6 @@ def make_launch_spec(metadata, npu_utils):
     )
 
 
-def _descriptor_signature(sig):
-    match = re.match(r"tensordesc<([^\[>]*)\[([^]]*)\]", sig)
-    if not match:
-        raise ValueError(f"Invalid tensor descriptor signature: {sig}")
-    dtype, shape = match.groups()
-    rank = shape.count(",") + 1
-    return [
-        "*" + dtype, *(["i64"] * (2 * rank)), "i1", *(["i32"] * rank),
-        *(["i64"] * rank)
-    ]
-
-
 def _expand_signature(sig, constants=(), path=()):
     if path in constants:
         # Keep the Python input positions, including expanded tuple/descriptor
@@ -261,7 +251,9 @@ def _expand_signature(sig, constants=(), path=()):
             for ty in _expand_signature(child, constants, (*path, index))
         ]
     if sig.startswith("tensordesc"):
-        return _descriptor_signature(sig)
+        return expand_signature([sig],
+                                tensordesc_meta=None,
+                                descriptor_type=None)
     return [sig]
 
 
@@ -282,13 +274,6 @@ def argument_types(signature, constants=()):
             else:
                 result.append((_KINDS[ty], -1))
     return result
-
-
-def make_tensordesc_arg(arg):
-    return [
-        arg.base, *arg.shape, *arg.strides, arg.padding == "nan", *arg.shape,
-        *arg.strides
-    ]
 
 
 def wrap_handle_tensordesc(launcher, signature):

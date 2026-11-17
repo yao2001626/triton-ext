@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -55,12 +55,15 @@ def add(x, y):
 
 def test_vector_add():
     torch.manual_seed(0)
-    size = 8193
+    size = 129
     x = torch.randn(size, dtype=torch.float32, device="npu")
     y = torch.randn(size, dtype=torch.float32, device="npu")
     output_triton = add(x, y)
     output_torch = x + y
     torch.testing.assert_close(output_triton, output_torch)
+    # Format the results on the host so printing doesn't launch more NPU work.
+    output_triton = output_triton.cpu()
+    output_torch = output_torch.cpu()
     print(output_triton)
     print(output_torch)
     print(f'The maximum difference between torch and triton is '

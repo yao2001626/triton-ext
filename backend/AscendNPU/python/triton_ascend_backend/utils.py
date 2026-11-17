@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -34,8 +34,6 @@ import platform
 from enum import IntEnum, auto
 from . import knobs
 from triton_ascend_backend.backend_register import backend_strategy_registry
-
-import pybind11
 
 # --- Ascend target-architecture classification -------------------------------
 # Single source of truth for generation membership, UB / RF capacities, and the
@@ -627,17 +625,53 @@ def _get_triton_opt_path() -> str:
     return _get_tool_path("triton-opt")
 
 
-def _get_cann_tool(tool_name, override=None):
+_BISHENGIR_TOOLS = ("bishengir-compile", "bishengir-opt",
+                    "bishengir-compile-a5", "bishengir-opt-a5", "hivmc",
+                    "hivmc-a5")
+
+
+def _get_bishengir_bundle():
+    override = os.environ.get("BISHENGIR_COMPILE")
+    configured = knobs.ascend.npu_compiler_path
+    if not override and not configured:
+        return None
+
+    root = Path(configured).expanduser().resolve() if configured else None
+    if root is not None and root.name == "bin":
+        root = root.parent
     if override:
-        path = Path(override).expanduser()
-        if not path.is_file() or not os.access(path, os.X_OK):
-            raise EnvironmentError(f"Compiler is not executable: {path}")
-        return str(path.resolve())
-    roots = [
-        knobs.ascend.npu_compiler_path,
-        os.environ.get("ASCEND_HOME_PATH")
-    ]
-    for root in filter(None, roots):
+        compiler = Path(override).expanduser().resolve()
+        if compiler.name != "bishengir-compile" or compiler.parent.name != "bin":
+            raise EnvironmentError(
+                "BISHENGIR_COMPILE must name <bundle>/bin/bishengir-compile")
+        if root is not None and root != compiler.parent.parent:
+            raise EnvironmentError(
+                "BISHENGIR_COMPILE and TRITON_NPU_COMPILER_PATH select different bundles"
+            )
+        root = compiler.parent.parent
+
+    for name in _BISHENGIR_TOOLS:
+        tool = root / "bin" / name
+        if name not in ("bishengir-compile", "bishengir-opt"
+                        ) and not tool.exists() and not tool.is_symlink():
+            continue
+        if (not tool.is_file() or not os.access(tool, os.X_OK)
+                or not tool.resolve().is_relative_to(root)):
+            raise EnvironmentError(
+                f"Incomplete AscendNPU-IR bundle: expected executable {tool}")
+    bitcode = list((root / "lib").glob("*.bc"))
+    if not bitcode or any(
+            not path.is_file() or not path.resolve().is_relative_to(root)
+            for path in bitcode):
+        raise EnvironmentError(
+            f"Incomplete AscendNPU-IR bundle: expected bundled bitcode in {root / 'lib'}"
+        )
+    return root
+
+
+def _get_cann_tool(tool_name, *, allow_path=True):
+    root = os.environ.get("ASCEND_HOME_PATH")
+    if root:
         root = Path(root).expanduser()
         for prefix in (root, root / f"{get_machine_arch()}-linux"):
             for directory in (prefix / "bin",
@@ -645,24 +679,54 @@ def _get_cann_tool(tool_name, override=None):
                 path = directory / tool_name
                 if path.is_file() and os.access(path, os.X_OK):
                     return str(path.resolve())
-    path = shutil.which(tool_name)
+    path = shutil.which(tool_name) if allow_path else None
     if path:
         return str(Path(path).resolve())
     raise EnvironmentError(
-        f"Cannot find {tool_name}; source CANN's set_env.sh or set TRITON_NPU_COMPILER_PATH"
-    )
+        f"Cannot find {tool_name}; source CANN's set_env.sh")
 
 
 def _get_npucompiler_path():
-    path = _get_cann_tool("bishengir-compile",
-                          os.environ.get("BISHENGIR_COMPILE"))
+    bundle = _get_bishengir_bundle()
     env = os.environ.copy()
-    env["PATH"] = str(Path(path).parent) + os.pathsep + env.get("PATH", "")
-    return path, env
+    if bundle is None:
+        path = _get_cann_tool("bishengir-compile")
+        env["PATH"] = str(Path(path).parent) + os.pathsep + env.get("PATH", "")
+        return path, env
+
+    # The bundle owns IR tools and bitcode; CANN owns the low-level compiler.
+    cann_bin = Path(_get_cann_tool("bisheng", allow_path=False)).parent
+    if any((cann_bin / tool).exists() for tool in _BISHENGIR_TOOLS):
+        raise EnvironmentError(
+            f"CANN's bisheng directory mixes in AscendNPU-IR tools: {cann_bin}"
+        )
+    other_paths = [
+        entry for entry in env.get("PATH", "").split(os.pathsep)
+        if entry and not any(
+            (Path(entry) / tool).exists() for tool in _BISHENGIR_TOOLS)
+    ]
+    env["PATH"] = os.pathsep.join(
+        [str(bundle / "bin"), str(cann_bin), *other_paths])
+    env["BISHENG_INSTALL_PATH"] = str(cann_bin)
+    libraries = [str(bundle / "lib")]
+    if (bundle / "lib64").is_dir():
+        libraries.append(str(bundle / "lib64"))
+    cann_root = Path(env["ASCEND_HOME_PATH"])
+    runtime_dirs = {(prefix / name).resolve()
+                    for prefix in (cann_root,
+                                   cann_root / f"{get_machine_arch()}-linux")
+                    for name in ("lib", "lib64")}
+    libraries.extend(
+        entry for entry in env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+        if entry and (Path(entry).resolve() in runtime_dirs or not (
+            Path(entry).resolve().parent / "bin/bishengir-compile").exists()))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(libraries)
+    return str(bundle / "bin/bishengir-compile"), env
 
 
 def _get_bisheng_path() -> str:
-    return _get_cann_tool("bisheng")
+    return _get_cann_tool("bisheng",
+                          allow_path=_get_bishengir_bundle() is None)
 
 
 def _is_valid_bishengir_path(path: str) -> bool:
@@ -679,13 +743,14 @@ def _is_valid_bishengir_path(path: str) -> bool:
 # if bishengir-compile is a newer version which does not generate kernel_reloc.o
 # any more.
 def _check_bishengir_api_change() -> bool:
-    bishengir_path, _ = _get_npucompiler_path()
+    bishengir_path, env = _get_npucompiler_path()
     if not _is_valid_bishengir_path(bishengir_path):
         print(f"ERROR: Invalid bishengir path format: {bishengir_path}")
         return False
     try:
         result = subprocess.run(
             [bishengir_path, "--help"],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -702,13 +767,14 @@ def _check_bishengir_api_change() -> bool:
 
 
 def _check_bishengir_is_regbased() -> bool:
-    bishengir_path, _ = _get_npucompiler_path()
+    bishengir_path, env = _get_npucompiler_path()
     if not _is_valid_bishengir_path(bishengir_path):
         print(f"ERROR: Invalid bishengir path format: {bishengir_path}")
         return False
     try:
         result = subprocess.run(
             [bishengir_path, "--help"],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -850,7 +916,6 @@ def _npu_ext_build_options(obj_name, kernel_launcher, asc_path,
         f"-I{os.path.join(asc_path, 'include')}",
         f"-I{os.path.join(asc_path, 'include/experiment')}",
         f"-I{os.path.join(asc_path, 'include/experiment/msprof')}",
-        f"-I{pybind11.get_include()}",
         f"-L{os.path.join(asc_path, 'lib64')}",
         "-lruntime",
         "-lascendcl",
@@ -1199,13 +1264,14 @@ def convert_dtype_to_numpy(dtype):
 
 
 def _check_bishengir_able_save_ir() -> bool:
-    bishengir_path, _ = _get_npucompiler_path()
+    bishengir_path, env = _get_npucompiler_path()
     if not _is_valid_bishengir_path(bishengir_path):
         print(f"ERROR: Invalid bishengir path format: {bishengir_path}")
         return False
     try:
         result = subprocess.run(
             [bishengir_path, "--help"],
+            env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

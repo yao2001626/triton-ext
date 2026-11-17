@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -112,6 +112,10 @@ class NPUUtils(object):
         ).load_kernel_binary(name, kernel, shared, device, mix_mode)
         # CANN reports no thread limit here; upstream treats zero as a limit.
         return module, function, registers, spills, max_threads or 0x7fffffff
+
+    def unload_module(self, module):
+        # Keep CANN registrations alive for queued launches that retain the function handle.
+        pass
 
     def _get_npu_device_limit_form_env(self) -> tuple[int, int]:
         """Read and validate the NPU_DEVICE_LIMIT env var, return the capped AICore and AIVector counts.
