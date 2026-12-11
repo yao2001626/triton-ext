@@ -64,9 +64,20 @@ _cached_hash = None
 
 
 def get_key():
+    """The backend cache key: these stages plus the native plugin.
+
+    libutlx.so lowers ops (tlx.wave_vote, buffer ops, ...) after TTIR, so a
+    rebuilt plugin can change a kernel's binary without changing its TTIR or
+    these stages. Hash it in, so Triton's cache never serves a kernel built by
+    another plugin build.
+    """
     global _cached_key
     if _cached_key is None:
-        _cached_key = pathlib.Path(__file__).read_text()
+        here = pathlib.Path(__file__)
+        plugin = here.parent / "libutlx.so"
+        digest = hashlib.sha256(
+            plugin.read_bytes()).hexdigest() if plugin.exists() else ""
+        _cached_key = here.read_text() + "\nlibutlx.so sha256 " + digest
     return _cached_key
 
 
@@ -101,6 +112,30 @@ def lower_warp_barrier_arrives_after_to_llvmir():
 
     add_to_llvmir_then_lower_warp_barrier_arrives._utlx = True
     ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_warp_barrier_arrives
+
+
+def lower_wave_votes_after_amd_to_llvmir():
+    """Run utlx_lower_wave_vote right after AMD's add_to_llvmir.
+
+    tlx.wave_vote (tlx.warp_any / warp_all / warp_predicate on AMD) folds the
+    register values its predicate lowers to, so it can only be lowered once
+    the TritonGPU-to-LLVM conversion has run, and make_llir runs that
+    conversion and everything after it in one pass manager. Wrap the pass
+    adder so the lowering lands directly behind the conversion, as for
+    NVIDIA's warp barrier arrives. The pass does nothing in modules without
+    wave votes.
+    """
+    ttgpuir = amd.passes.ttgpuir
+    add_to_llvmir = ttgpuir.add_to_llvmir
+    if getattr(add_to_llvmir, "_utlx", False):
+        return
+
+    def add_to_llvmir_then_lower_wave_votes(pm, *args, **kwargs):
+        add_to_llvmir(pm, *args, **kwargs)
+        passes.plugin.utlx_lower_wave_vote(pm, [])
+
+    add_to_llvmir_then_lower_wave_votes._utlx = True
+    ttgpuir.add_to_llvmir = add_to_llvmir_then_lower_wave_votes
 
 
 def optimize_descriptor_encoding_for_tma_copies():
@@ -164,6 +199,9 @@ def inspect_stages_hook(self=None,
                     str(warp_size),
                     str(options.num_ctas)
                 ])
+            # uTLX: find the tt.load / tt.store of tlx.buffer_load /
+            # buffer_store (see utlx_lower_buffer_accesses below).
+            passes.plugin.utlx_mark_buffer_accesses(pm, [])
             pm.run(mod, 'make_ttgir_early')
 
             # Phase 2: AMD TTGIR pipeline with uTLX layout pass
@@ -233,18 +271,41 @@ def inspect_stages_hook(self=None,
             if use_block_pingpong and options.num_stages > 1:
                 amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
+            # uTLX: the layout passes are done; put tlx.buffer_* ops back in
+            # the layout their contiguity was promised for.
+            passes.plugin.utlx_keep_buffer_op_layout(pm, [])
+            # uTLX: again, for the accesses a pass above rebuilt (e.g.
+            # OptimizeEpilogue's stores).
+            passes.plugin.utlx_mark_buffer_accesses(pm, [])
             if knobs.amd.use_buffer_ops:
+                # uTLX: stock CanonicalizePointers cannot rewrite the buffer
+                # ops tlx.buffer_load and friends create; keep their bases out
+                # of its reach.
+                passes.plugin.utlx_hide_buffer_op_bases(pm, [])
                 amd.passes.ttgpuir.add_canonicalize_pointers(pm)
+                passes.plugin.utlx_restore_buffer_op_bases(pm, [])
                 passes.common.add_canonicalizer(pm)
+                # uTLX: stock ConvertToBufferOps would turn a volatile load into a
+                # side-effect-free buffer load, erasing spin-wait loops (cross-rank
+                # barriers). fbtriton's pass skips volatile loads; hide them here.
+                passes.plugin.utlx_hide_volatile_loads(pm, [])
                 amd.passes.ttgpuir.add_convert_to_buffer_ops(
                     pm,
                     options.arch,
                     knobs.amd.use_buffer_atomics,
                     knobs.amd.buffer_ops_analyze_small_tensor_range,
                 )
-                # uTLX: likewise for the vector width buffer_loads record.
+                passes.plugin.utlx_restore_volatile_loads(pm, [])
+                # uTLX: tlx.buffer_load / buffer_store accesses the stock pass
+                # left (pointer behind a layout conversion, offsets it cannot
+                # bound) become buffer ops too, as on the fork.
+                passes.plugin.utlx_lower_buffer_accesses(pm, [])
+                # uTLX: gfx942/gfx950 vector loads need no base alignment;
+                # raise the vector width buffer_loads record.
                 passes.plugin.utlx_widen_unaligned_buffer_loads(pm, [])
                 amd.passes.ttgpuir.add_optimize_buffer_op_ptr(pm)
+            else:
+                passes.plugin.utlx_lower_buffer_accesses(pm, [])
 
             amd.passes.ttgpuir.add_fold_true_cmpi(pm)
             amd.passes.ttgpuir.add_prepare_if_combining(pm)
@@ -264,6 +325,8 @@ def inspect_stages_hook(self=None,
 
         stages["ttgir"] = lambda src, metadata: make_ttgir_wrapper(
             src, metadata)
+
+        lower_wave_votes_after_amd_to_llvmir()
 
         # As on NVIDIA: make_llir's shared-memory alias analysis (via
         # ConvertWarpPipeline and AllocateAMDGPUSharedMemory) rejects

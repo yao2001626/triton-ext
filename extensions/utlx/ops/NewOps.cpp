@@ -285,6 +285,95 @@ void utlx::createWorkgroupBarrier(TritonOpBuilder &self,
   createSchedBarrierNone(builder, loc);
 }
 
+static std::optional<int64_t> extractConstInt(mlir::Value v);
+
+/// The amdg buffer ops take their optional operands as AttrSizedOperandSegments
+/// and a trusted `contiguity` vector-width attribute. `segments` gives each
+/// operand group's size in declaration order; `args` holds the present
+/// operands in that order.
+///
+/// Stock TritonAMDGPUCanonicalizePointers cannot rewrite these ops; the
+/// utlx-hide-buffer-op-bases / utlx-restore-buffer-op-bases passes around it
+/// take care of that.
+static mlir::Operation *
+createBufferOp(TritonOpBuilder &self, llvm::StringRef opName,
+               mlir::TypeRange resultTypes, mlir::ValueRange args,
+               llvm::ArrayRef<int32_t> segments, mlir::Value contiguityVal) {
+  auto contiguity = extractConstInt(contiguityVal);
+  if (!contiguity || *contiguity < 1)
+    return nullptr;
+  auto &builder = self.getBuilder();
+  llvm::SmallVector<mlir::NamedAttribute> attrs = {
+      builder.getNamedAttr("operandSegmentSizes",
+                           builder.getDenseI32ArrayAttr(segments)),
+      builder.getNamedAttr("contiguity",
+                           builder.getI32IntegerAttr(*contiguity)),
+  };
+  // The contiguity holds for the offsets' layout only; record it for
+  // utlx-keep-buffer-op-layout. All tensor operands share that layout.
+  if (*contiguity > 1)
+    for (mlir::Value arg : args)
+      if (auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(arg.getType()))
+        if (tensorTy.getEncoding()) {
+          attrs.push_back(builder.getNamedAttr("utlx.buffer_layout",
+                                               tensorTy.getEncoding()));
+          break;
+        }
+  return createRuntimeOp(builder, self.getLastLoc(), opName, resultTypes, args,
+                         attrs);
+}
+
+/// utlx_buffer_load(result_slot, ptr, offsets, [mask, [other,]] contiguity)
+/// -> tensor with the shape and encoding of `offsets`.
+void utlx::createBufferLoad(TritonOpBuilder &self,
+                            std::vector<mlir::Value> &operands) {
+  if (operands.size() < 4 || operands.size() > 6)
+    return;
+  int32_t numOpt = operands.size() - 4;
+  mlir::Value ptr = operands[1], offsets = operands[2];
+  auto ptrTy = mlir::dyn_cast<mlir::triton::PointerType>(ptr.getType());
+  auto offsetsTy = mlir::dyn_cast<mlir::RankedTensorType>(offsets.getType());
+  if (!ptrTy || !offsetsTy)
+    return;
+  auto resultTy = mlir::RankedTensorType::get(
+      offsetsTy.getShape(), ptrTy.getPointeeType(), offsetsTy.getEncoding());
+  llvm::SmallVector<mlir::Value> args(operands.begin() + 1, operands.end() - 1);
+  // ptr, offsets, stride, mask, other
+  auto *op = createBufferOp(self, "amdg.buffer_load", {resultTy}, args,
+                            {1, 1, 0, numOpt > 0, numOpt > 1}, operands.back());
+  if (op)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_buffer_load_to_local(result_slot, dest, ptr, offsets,
+///                           [mask, [other,]] contiguity) -> async token
+void utlx::createBufferLoadToLocal(TritonOpBuilder &self,
+                                   std::vector<mlir::Value> &operands) {
+  if (operands.size() < 5 || operands.size() > 7)
+    return;
+  int32_t numOpt = operands.size() - 5;
+  llvm::SmallVector<mlir::Value> args(operands.begin() + 1, operands.end() - 1);
+  auto token = self.getBuilder().getType<ttg::AsyncTokenType>();
+  // dest, ptr, offsets, mask, other, stride
+  auto *op =
+      createBufferOp(self, "amdg.buffer_load_to_local", {token}, args,
+                     {1, 1, 1, numOpt > 0, numOpt > 1, 0}, operands.back());
+  if (op)
+    operands[0] = op->getResult(0);
+}
+
+/// utlx_buffer_store(value, ptr, offsets, [mask,] contiguity)
+void utlx::createBufferStore(TritonOpBuilder &self,
+                             std::vector<mlir::Value> &operands) {
+  if (operands.size() < 5 || operands.size() > 6)
+    return;
+  int32_t numOpt = operands.size() - 5;
+  llvm::SmallVector<mlir::Value> args(operands.begin() + 1, operands.end() - 1);
+  // value, ptr, offsets, stride, mask
+  createBufferOp(self, "amdg.buffer_store", {}, args, {1, 1, 1, 0, numOpt},
+                 operands.back());
+}
+
 // ---------------------------------------------------------------------------
 // Modified ops
 // ---------------------------------------------------------------------------
@@ -1593,4 +1682,127 @@ void utlx::createReconcileRegionTypes(TritonOpBuilder &self,
         reconcileOperands(call, callee.getFunctionType().getInputs());
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// AMD wave-level control and scheduling hints
+// ---------------------------------------------------------------------------
+
+/// utlx_wave_vote(pred, kind) -> i1: tlx.wave_vote; kind 0 = any, 1 = all.
+/// Lowered after TritonGPU-to-LLVM conversion by utlx_lower_wave_vote.
+void utlx::createWaveVote(TritonOpBuilder &self,
+                          std::vector<mlir::Value> &operands) {
+  if (operands.size() < 3)
+    return;
+  auto kind = extractConstInt(operands[2]);
+  if (!kind || (*kind != 0 && *kind != 1))
+    return;
+  auto &builder = self.getBuilder();
+  operands[0] = self.create<tlx::WaveVoteOp>(
+      builder.getI1Type(), operands[1],
+      builder.getStringAttr(*kind == 0 ? "any" : "all"));
+}
+
+/// The rocdl SchedGroupMask attribute for an integer mask (LLVM AMDGPU
+/// scheduling-class bits 0..11).
+static mlir::Attribute schedGroupMask(mlir::MLIRContext *ctx, int64_t mask) {
+  static const char *names[] = {"non_mem_non_sideeffect",
+                                "valu",
+                                "salu",
+                                "mfma_wmma",
+                                "all_vmem",
+                                "vmem_read",
+                                "vmem_write",
+                                "all_ds",
+                                "ds_read",
+                                "ds_write",
+                                "transcendental",
+                                "ldsdma"};
+  std::string text = "#rocdl<sched_group_mask ";
+  if (mask == 0) {
+    text += "none";
+  } else {
+    bool first = true;
+    for (int bit = 0; bit < 12; ++bit) {
+      if (!(mask & (int64_t{1} << bit)))
+        continue;
+      if (!first)
+        text += "|";
+      text += names[bit];
+      first = false;
+    }
+  }
+  text += ">";
+  return mlir::parseAttribute(text, ctx);
+}
+
+/// utlx_amd_sched_barrier(mask): rocdl.sched.barrier, fbtriton's
+/// tlx.amd_sched_barrier. No instruction of a class outside `mask` is
+/// scheduled across it (mask 0: none at all).
+void utlx::createAMDSchedBarrier(TritonOpBuilder &self,
+                                 std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto mask = extractConstInt(operands[1]);
+  if (!mask)
+    return;
+  auto &builder = self.getBuilder();
+  auto attr = schedGroupMask(builder.getContext(), *mask);
+  if (!attr)
+    return;
+  createRuntimeOp(builder, self.getLastLoc(), "rocdl.sched.barrier", {}, {},
+                  {builder.getNamedAttr("mask", attr)});
+}
+
+/// utlx_amd_sched_group_barrier(mask, size, sync_id):
+/// rocdl.sched.group.barrier.
+void utlx::createAMDSchedGroupBarrier(TritonOpBuilder &self,
+                                      std::vector<mlir::Value> &operands) {
+  if (operands.size() < 4)
+    return;
+  auto mask = extractConstInt(operands[1]);
+  auto size = extractConstInt(operands[2]);
+  auto syncId = extractConstInt(operands[3]);
+  if (!mask || !size || !syncId)
+    return;
+  auto &builder = self.getBuilder();
+  auto attr = schedGroupMask(builder.getContext(), *mask);
+  if (!attr)
+    return;
+  createRuntimeOp(
+      builder, self.getLastLoc(), "rocdl.sched.group.barrier", {}, {},
+      {builder.getNamedAttr("mask", attr),
+       builder.getNamedAttr("size", builder.getI32IntegerAttr(*size)),
+       builder.getNamedAttr("groupId", builder.getI32IntegerAttr(*syncId))});
+}
+
+/// utlx_amd_iglp_opt(variant): rocdl.iglp.opt.
+void utlx::createAMDIglpOpt(TritonOpBuilder &self,
+                            std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  auto variant = extractConstInt(operands[1]);
+  if (!variant)
+    return;
+  auto &builder = self.getBuilder();
+  createRuntimeOp(
+      builder, self.getLastLoc(), "rocdl.iglp.opt", {}, {},
+      {builder.getNamedAttr("variant", builder.getI32IntegerAttr(*variant))});
+}
+
+/// utlx_amd_readfirstlane(value) -> value: rocdl.readfirstlane on a scalar
+/// i32 / i64 / f32, fbtriton's amdg.assume_uniform. Makes a value the kernel
+/// knows is wave-uniform (a page id loaded per lane, say) an SGPR value.
+void utlx::createAMDReadFirstLane(TritonOpBuilder &self,
+                                  std::vector<mlir::Value> &operands) {
+  if (operands.size() < 2)
+    return;
+  mlir::Value value = operands[1];
+  mlir::Type ty = value.getType();
+  if (!ty.isInteger(32) && !ty.isInteger(64) && !ty.isF32())
+    return;
+  auto *op = createRuntimeOp(self.getBuilder(), self.getLastLoc(),
+                             "rocdl.readfirstlane", {ty}, {value});
+  if (op && op->getNumResults() > 0)
+    operands[0] = op->getResult(0);
 }

@@ -120,6 +120,31 @@ struct TDMRowIndicesPattern : public ConversionPattern {
   }
 };
 
+// The amdg buffer ops the plugin creates at TTIR level (utlx_buffer_load and
+// friends), matched by name for the same reason as TDMRowIndicesPattern. The
+// frontend only creates them for offsets with a layout and gives mask, other
+// and a stored value that layout too, so this is a safety net: operands and
+// results only need their types converted.
+struct BufferOpTypesPattern : public ConversionPattern {
+  BufferOpTypesPattern(TypeConverter &converter, StringRef name,
+                       MLIRContext *context)
+      : ConversionPattern(converter, name, 1, context) {}
+
+  LogicalResult
+  matchAndRewrite(Operation *op, ArrayRef<Value> operands,
+                  ConversionPatternRewriter &rewriter) const override {
+    SmallVector<Type> types;
+    if (failed(getTypeConverter()->convertTypes(op->getResultTypes(), types)))
+      return failure();
+    OperationState state(op->getLoc(), op->getName());
+    state.addOperands(operands);
+    state.addTypes(types);
+    state.addAttributes(op->getAttrs());
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
 // --- TLX explicit register-layout ops -------------------------------------
 //
 // tlx.require_layout carries the encoding the kernel asked for in its *result*
@@ -720,6 +745,14 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
 #ifdef UTLX_TRITON_HAS_CAT_OP
   patterns.insert<TritonCatPattern>(typeConverter, context);
 #endif
+#ifdef UTLX_TRITON_HAS_ATOMIC_LOAD_STORE
+  // As upstream's populateTritonPatterns (triton-lang/triton#11591): without
+  // these, tl.atomic_load / atomic_poll / atomic_store fail to legalize.
+  patterns.insert<GenericOpPattern<triton::AtomicLoadOp>,
+                  GenericOpPattern<triton::AtomicPollOp>,
+                  GenericOpPattern<triton::AtomicStoreOp>>(typeConverter,
+                                                           context);
+#endif
 }
 
 //
@@ -1030,6 +1063,13 @@ public:
             [&](Operation *op) { return typeConverter.isLegal(op); });
         patterns.add<TDMRowIndicesPattern>(typeConverter, name, context);
       }
+      for (StringRef name : {"amdg.buffer_load", "amdg.buffer_load_to_local",
+                             "amdg.buffer_store"}) {
+        convTarget.addDynamicallyLegalOp(
+            OperationName(name, context),
+            [&](Operation *op) { return typeConverter.isLegal(op); });
+        patterns.add<BufferOpTypesPattern>(typeConverter, name, context);
+      }
     }
     // TODO: can we use
     //    mlir::scf::populateSCFStructurealTypeConversionsAndLegality(...) here?
@@ -1048,6 +1088,11 @@ public:
           return !isa<RankedTensorType>(op.getType());
         });
     convTarget.addIllegalOp<mlir::triton::tlx::ReleaseLayoutOp>();
+    // tlx.wave_vote takes a tensor predicate: give it the encoded operand.
+    convTarget.addDynamicallyLegalOp<mlir::triton::tlx::WaveVoteOp>(
+        allTensorsEncoded);
+    patterns.insert<GenericOpPattern<mlir::triton::tlx::WaveVoteOp>>(
+        typeConverter, context);
 
     // Set module attributes (same as upstream ConvertTritonToTritonGPU).
     Builder b(&getContext());
@@ -1127,6 +1172,30 @@ public:
             transOp.getOrder(), resultEncoding, transOp.getLoc())))
       return failure();
     return resultEncoding;
+  }
+
+  // Set by tlx.local_alloc(layout=...) on the alloc it creates with the
+  // kernel's encoding (mem_ops._PINNED_ALLOC_ATTR).
+  static constexpr llvm::StringLiteral kPinnedAllocAttr = "utlx.pinned_layout";
+
+  // Whether the memdesc view chain of `memDesc` starts at such an alloc.
+  static bool reachesPinnedAlloc(Value memDesc) {
+    DenseSet<Value> seen;
+    SmallVector<Value> work{memDesc};
+    while (!work.empty()) {
+      Value v = work.pop_back_val();
+      if (!seen.insert(v).second)
+        continue;
+      Operation *def = v.getDefiningOp();
+      if (!def)
+        continue;
+      if (def->hasAttr(kPinnedAllocAttr))
+        return true;
+      for (Value operand : def->getOperands())
+        if (isa<triton::gpu::MemDescType>(operand.getType()))
+          work.push_back(operand);
+    }
+    return false;
   }
 
   // Give `memDesc` the encoding `targetEncoding`, then carry it to every view
@@ -1225,6 +1294,13 @@ public:
         if (isa_and_nonnull<triton::gpu::PaddedSharedEncodingAttr,
                             triton::gpu::SharedLinearEncodingAttr>(
                 srcType.getEncoding()))
+          continue;
+        // Likewise any alloc the kernel gave a layout (e.g. a swizzled
+        // shared layout chosen against bank conflicts). The encoding alone
+        // cannot tell: an alloc without layout= is swizzled too (the
+        // default), and that one is ours to retag, so mem_ops marks the
+        // explicit ones.
+        if (reachesPinnedAlloc(localLoadOp->getOperand(0)))
           continue;
         if (isa_and_nonnull<triton::gpu::SharedEncodingTrait>(
                 srcType.getEncoding())) {

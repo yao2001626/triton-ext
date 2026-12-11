@@ -903,6 +903,31 @@ static void registerLowerWarpBarrierArrivePassFn() {
   utlx::registerLowerWarpBarrierArrivePass();
 }
 
+static void addLowerWaveVotePass(mlir::PassManager *pm,
+                                 const std::vector<std::string> &) {
+  pm->addPass(utlx::createLowerWaveVotePass());
+}
+
+static void registerLowerWaveVotePassFn() { utlx::registerLowerWaveVotePass(); }
+
+static void addHideVolatileLoadsPass(mlir::PassManager *pm,
+                                     const std::vector<std::string> &) {
+  pm->addPass(utlx::createHideVolatileLoadsPass());
+}
+
+static void registerHideVolatileLoadsPassFn() {
+  utlx::registerHideVolatileLoadsPass();
+}
+
+static void addRestoreVolatileLoadsPass(mlir::PassManager *pm,
+                                        const std::vector<std::string> &) {
+  pm->addPass(utlx::createRestoreVolatileLoadsPass());
+}
+
+static void registerRestoreVolatileLoadsPassFn() {
+  utlx::registerRestoreVolatileLoadsPass();
+}
+
 static void
 addOptimizeDescriptorEncodingPass(mlir::PassManager *pm,
                                   const std::vector<std::string> &) {
@@ -982,6 +1007,51 @@ static void registerWidenUnalignedBufferLoadsPassFn() {
   utlx::registerWidenUnalignedBufferLoadsPass();
 }
 
+static void addKeepBufferOpLayoutPass(mlir::PassManager *pm,
+                                      const std::vector<std::string> &) {
+  pm->addPass(utlx::createKeepBufferOpLayoutPass());
+}
+
+static void registerKeepBufferOpLayoutPassFn() {
+  utlx::registerKeepBufferOpLayoutPass();
+}
+
+static void addHideBufferOpBasesPass(mlir::PassManager *pm,
+                                     const std::vector<std::string> &) {
+  pm->addPass(utlx::createHideBufferOpBasesPass());
+}
+
+static void registerHideBufferOpBasesPassFn() {
+  utlx::registerHideBufferOpBasesPass();
+}
+
+static void addRestoreBufferOpBasesPass(mlir::PassManager *pm,
+                                        const std::vector<std::string> &) {
+  pm->addPass(utlx::createRestoreBufferOpBasesPass());
+}
+
+static void registerRestoreBufferOpBasesPassFn() {
+  utlx::registerRestoreBufferOpBasesPass();
+}
+
+static void addMarkBufferAccessesPass(mlir::PassManager *pm,
+                                      const std::vector<std::string> &) {
+  pm->addPass(utlx::createMarkBufferAccessesPass());
+}
+
+static void registerMarkBufferAccessesPassFn() {
+  utlx::registerMarkBufferAccessesPass();
+}
+
+static void addLowerBufferAccessesPass(mlir::PassManager *pm,
+                                       const std::vector<std::string> &) {
+  pm->addPass(utlx::createLowerBufferAccessesPass());
+}
+
+static void registerLowerBufferAccessesPassFn() {
+  utlx::registerLowerBufferAccessesPass();
+}
+
 // --- Ported AMD passes ---
 // NOTE: AMD barrier passes are disabled until triton-tlx-core-changes patch
 // is applied. Uncomment when patched triton is available:
@@ -1039,6 +1109,8 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_ping_pong_sync", TRITON_EXT_VERSION, addPingPongSyncPass,
        registerPingPongSyncPassFn},
       // AMD passes
+      {"utlx_lower_wave_vote", TRITON_EXT_VERSION, addLowerWaveVotePass,
+       registerLowerWaveVotePassFn},
       {"utlx_dot_operand_local_load", TRITON_EXT_VERSION,
        addDotOperandLocalLoadPass, registerDotOperandLocalLoadPassFn},
       {"utlx_keep_load_layout", TRITON_EXT_VERSION, addKeepLoadLayoutPass,
@@ -1052,6 +1124,20 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       {"utlx_widen_unaligned_buffer_loads", TRITON_EXT_VERSION,
        addWidenUnalignedBufferLoadsPass,
        registerWidenUnalignedBufferLoadsPassFn},
+      {"utlx_keep_buffer_op_layout", TRITON_EXT_VERSION,
+       addKeepBufferOpLayoutPass, registerKeepBufferOpLayoutPassFn},
+      {"utlx_hide_volatile_loads", TRITON_EXT_VERSION, addHideVolatileLoadsPass,
+       registerHideVolatileLoadsPassFn},
+      {"utlx_restore_volatile_loads", TRITON_EXT_VERSION,
+       addRestoreVolatileLoadsPass, registerRestoreVolatileLoadsPassFn},
+      {"utlx_hide_buffer_op_bases", TRITON_EXT_VERSION,
+       addHideBufferOpBasesPass, registerHideBufferOpBasesPassFn},
+      {"utlx_restore_buffer_op_bases", TRITON_EXT_VERSION,
+       addRestoreBufferOpBasesPass, registerRestoreBufferOpBasesPassFn},
+      {"utlx_mark_buffer_accesses", TRITON_EXT_VERSION,
+       addMarkBufferAccessesPass, registerMarkBufferAccessesPassFn},
+      {"utlx_lower_buffer_accesses", TRITON_EXT_VERSION,
+       addLowerBufferAccessesPass, registerLowerBufferAccessesPassFn},
       // Ported AMD passes (disabled until patched triton is available)
       // {"utlx_amd_lower_barrier_ops", TRITON_EXT_VERSION,
       //  addAMDLowerBarrierOpsPass, registerAMDLowerBarrierOpsPassFn},
@@ -1105,6 +1191,14 @@ TRITON_PLUGIN_API plugin::PluginInfo *tritonGetPluginInfo() {
       // New AMD ops (runtime op creation)
       {"utlx_read_barrier_phase", utlx::createReadBarrierPhase},
       {"utlx_workgroup_barrier", utlx::createWorkgroupBarrier},
+      {"utlx_wave_vote", utlx::createWaveVote},
+      {"utlx_amd_sched_barrier", utlx::createAMDSchedBarrier},
+      {"utlx_amd_sched_group_barrier", utlx::createAMDSchedGroupBarrier},
+      {"utlx_amd_iglp_opt", utlx::createAMDIglpOpt},
+      {"utlx_amd_readfirstlane", utlx::createAMDReadFirstLane},
+      {"utlx_buffer_load", utlx::createBufferLoad},
+      {"utlx_buffer_load_to_local", utlx::createBufferLoadToLocal},
+      {"utlx_buffer_store", utlx::createBufferStore},
       // AMD TDM ops (runtime op creation)
       {"utlx_async_tdm_copy_global_to_local",
        utlx::createAsyncTDMCopyGlobalToLocal},

@@ -7,30 +7,38 @@ allocation control -- they do not change the values a kernel computes. This
 module provides each one on upstream Triton with the same results:
 
 * Value-preserving markers (``amd_register_resident``,
-  ``amd_register_class_anchor``, ``amd_mfma_commit``, ``assert_same_layout``,
-  ``amd_sched_barrier``, ``amd_iglp_opt``, ``assume_uniform``) validate their
-  arguments as the fork does and return their inputs unchanged.
+  ``amd_register_class_anchor``, ``amd_mfma_commit``, ``assert_same_layout``)
+  validate their arguments as the fork does and return their inputs unchanged.
+* The scheduling hints ``amd_sched_barrier``, ``amd_sched_group_barrier`` and
+  ``amd_iglp_opt`` emit the same ``rocdl`` intrinsics the fork's builder does,
+  and ``assume_uniform`` is ``rocdl.readfirstlane`` on a scalar.
+* ``buffer_load_to_local`` is the fork's amdg.buffer_load_to_local, with its
+  trusted ``contiguity``, as are ``tlx.buffer_load`` and ``buffer_store``
+  (layout_ops); passes/amd/BufferOps.cpp carries them through the stock
+  pipeline.
 * Ops with an upstream equivalent are rewritten onto it:
   ``amd_scheduled_mfma`` is ``tl.dot``, ``rematerialized_range`` is
-  ``tl.arange``, ``buffer_load_to_local`` is ``async_load`` on ``ptr +
-  offsets`` (the AMD backend's buffer-op conversion turns that back into a
-  buffer load), and ``buffer_atomic_add`` is ``tl.atomic_add`` on
+  ``tl.arange``, and ``buffer_atomic_add`` is ``tl.atomic_add`` on
   ``ptr + offsets``.
 * ``extract_slice`` selects the slice with reshape/permute/split rather than
   ``amdg.extract_slice``, which needs encoded types TTIR does not have yet.
-* ``warp_predicate`` computes the body for every lane and selects the result
-  per lane, and ``warp_any`` reduces over the whole CTA rather than one wave.
-  Both are conservative: the fork's kernels only use them to skip work whose
-  result is masked anyway, so doing the work everywhere gives the same values.
+* On AMD, ``warp_any`` / ``warp_all`` are wave-local votes (``tlx.wave_vote``,
+  lowered to ``llvm.amdgcn.ballot`` after TritonGPU-to-LLVM conversion), and
+  ``warp_predicate`` runs ``body`` under a branch on that vote, so a wavefront
+  with no active lane skips it, as on the fork. Lanes of a taking wavefront
+  that are inactive keep ``inits`` through a select (none with
+  ``wave_uniform=True``). Elsewhere both fall back to the conservative forms:
+  ``warp_any`` reduces over the whole CTA, ``warp_predicate`` runs the body
+  everywhere and selects.
 
-The scheduling these ops ask for is lost, so kernels written around them run
-correctly but not at the fork's speed.
+Register-class placement and the fork's MFMA scheduling are still lost.
 """
 
 import builtins
 
 import triton.language as tlang
 import triton.language.core as tl
+from triton._C.libtriton import ir
 from triton.runtime.jit import jit
 
 from . import types as tlx
@@ -44,6 +52,17 @@ def _uw(x):
 
 def _is_pow2(n):
     return n > 0 and n & (n - 1) == 0
+
+
+def _is_amd(semantic):
+    """Whether the kernel is being compiled for an AMD (gfx) target."""
+    arch = getattr(getattr(semantic.builder, "options", None), "arch", "")
+    return isinstance(arch, str) and arch.startswith("gfx")
+
+
+def _checked(handle, op):
+    from ._compat import checked_handle
+    return checked_handle(handle, op)
 
 
 def _check_contiguity(contiguity):
@@ -60,6 +79,95 @@ def _verify_buffer_ops(ptr, offsets, mask=None, other=None):
         "offsets element type must be int32 or uint32"
     if other is not None:
         assert mask is not None, "when other is set, mask must also be set"
+
+
+def _native_buffer_ops(semantic, offsets, cache=None, has_result=True):
+    """Whether to emit the amdg buffer ops directly, as the fork does.
+
+    Only for offsets with an explicit layout: the ops keep it, and their
+    trusted ``contiguity`` holds for it. Coalesce does not lay these ops out,
+    so offsets without one take the ``ptr + offsets`` fallback, which it does,
+    with the contiguity as axis-analysis hints (:func:`_trusted_ptrs`).
+    A cache modifier is set on the op's result afterwards
+    (:func:`_set_cache_policy`), which needs Triton 3.9's cache-policy
+    attribute and an op with a result; anything else that sets one keeps the
+    fallback.
+    """
+    b = semantic.builder
+    if (getattr(b.options, "backend_name", None) != "hip"
+            or not hasattr(b, "utlx_buffer_load")
+            or not isinstance(offsets.type, _carrier_type)):
+        return False
+    return not _uw(cache) or (has_result and hasattr(b, "get_cache_policy"))
+
+
+def _trusted_ptrs(semantic, ptr, offsets, contiguity):
+    """``ptr + offsets``, with the fork's trusted ``contiguity`` as hints: runs
+    of that many elements along the minor dim, starting aligned."""
+    ptrs = semantic.add(ptr, offsets, False)
+    contiguity = _uw(contiguity)
+    if contiguity > 1 and ptrs.type.is_block():
+        rank = len(ptrs.type.shape)
+        nbytes = contiguity * ptr.type.element_ty.primitive_bitwidth // 8
+        ctx = ptrs.handle.get_context()
+        ptrs.handle.set_attr(
+            "tt.contiguity", ir.make_attr([1] * (rank - 1) + [contiguity],
+                                          ctx))
+        ptrs.handle.set_attr("tt.divisibility",
+                             ir.make_attr([1] * (rank - 1) + [nbytes], ctx))
+    return ptrs
+
+
+def _buffer_access_ptrs(semantic, ptr, offsets, contiguity):
+    """:func:`_trusted_ptrs` for a buffer_load / buffer_store that does not
+    create the amdg op itself. On AMD the addptr is marked so that the access
+    still becomes one when the stock ConvertToBufferOps leaves it
+    (passes/amd/BufferOps.cpp)."""
+    ptrs = _trusted_ptrs(semantic, ptr, offsets, contiguity)
+    if (getattr(semantic.builder.options, "backend_name", None) == "hip"
+            and ptrs.type.is_block()):
+        ptrs.handle.set_attr("utlx.buffer_ptr",
+                             semantic.builder.get_unit_attr())
+    return ptrs
+
+
+def _set_cache_policy(semantic, handle, cache):
+    """Give the buffer op defining ``handle`` the cache modifier ``cache``."""
+    cache = _uw(cache)
+    if cache:
+        handle.set_attr(
+            "cachePolicy",
+            semantic.builder.get_cache_policy(cache.removeprefix("."),
+                                              "evict_normal"))
+
+
+def _like_offsets(semantic, v, offsets, dtype):
+    """``v`` as a ``dtype`` tensor with the shape and layout of ``offsets``:
+    the buffer ops require mask and other to match the offsets exactly."""
+    from .compiler.semantic import _encoding
+    v = semantic.cast(semantic.to_tensor(_uw(v)), dtype)
+    shape = list(offsets.type.shape)
+    if not v.type.is_block():
+        v = semantic.splat(v, shape)
+    elif list(v.type.shape) != shape:
+        v = semantic.broadcast_impl_shape(v, shape)
+    if _encoding(v) != _encoding(offsets):
+        v = _require(semantic, v, offsets)
+    return v
+
+
+def _buffer_operands(semantic, ptr, offsets, mask, other):
+    """Handles for ``ptr, offsets[, mask[, other]]`` in the order the
+    ``utlx_buffer_*`` ops take them."""
+    mask, other = _uw(mask), _uw(other)
+    handles = [ptr.handle, offsets.handle]
+    if mask is not None:
+        handles.append(_like_offsets(semantic, mask, offsets, tl.int1).handle)
+        if other is not None:
+            handles.append(
+                _like_offsets(semantic, other, offsets,
+                              ptr.type.scalar.element_ty).handle)
+    return handles
 
 
 def _keep_type(handle, like):
@@ -83,16 +191,28 @@ def buffer_load_to_local(dest,
                          _semantic=None) -> tlx.async_token:
     """Async copy ``ptr[offsets]`` into ``dest``; returns an async token.
 
-    ``contiguity`` is a trusted vectorization hint in the fork. Here the
-    vector width comes from the backend's own axis analysis instead.
+    On AMD, with laid-out offsets, this is the fork's
+    amdg.buffer_load_to_local, with ``contiguity`` as its trusted vector width.
+    Otherwise it is ``async_load`` on ``ptr + offsets`` with ``contiguity`` as
+    axis-analysis hints.
     """
+    from ._compat import checked_handle
     from .mem_ops import async_load
 
     mask = _uw(mask)
     other = _uw(other)
     _verify_buffer_ops(ptr, offsets, mask, other)
     _check_contiguity(contiguity)
-    ptrs = _semantic.add(ptr, offsets, False)
+    if _native_buffer_ops(_semantic, offsets, cache_modifier):
+        b = _semantic.builder
+        token = b.utlx_buffer_load_to_local(
+            [dest.handle] +
+            _buffer_operands(_semantic, ptr, offsets, mask, other) +
+            [b.get_int32(_uw(contiguity))])
+        token = checked_handle(token, "buffer_load_to_local")
+        _set_cache_policy(_semantic, token, cache_modifier)
+        return tlx.async_token(token)
+    ptrs = _trusted_ptrs(_semantic, ptr, offsets, contiguity)
     return async_load(ptrs,
                       dest,
                       mask=mask,
@@ -241,18 +361,32 @@ def amd_register_resident(value,
 
 @tl.builtin
 def assume_uniform(value, _semantic=None):
-    """Wave-uniformity hint; returns ``value`` unchanged.
+    """Wave-uniformity hint: the value of the first active lane.
 
     The fork emits ``amdg.assume_uniform`` (``v_readfirstlane``) so a scalar
-    loaded from memory -- typically a buffer-op base pointer -- can live in an
-    SGPR. Upstream has no such op; without it the backend keeps the value
-    per-lane, which may mean a waterfall loop around buffer accesses, but the
-    results are the same.
+    loaded from memory -- typically a page id or a buffer-op base pointer --
+    lives in an SGPR. On AMD this emits ``rocdl.readfirstlane`` for a scalar
+    32/64-bit integer, f32 or pointer (through its 64-bit integer). Other
+    values, and other targets, are returned unchanged.
     """
     assert isinstance(value, tl.tensor), "value must be a tensor"
     ty = value.type
     assert ty.is_ptr() or ty.primitive_bitwidth >= 16, \
         f"assume_uniform expects a scalar pointer or a 16/32/64-bit value, got {ty}"
+    if ty.is_block() or not _is_amd(_semantic):
+        return value
+    builder = _semantic.builder
+    if ty.is_ptr():
+        as_int = builder.create_ptr_to_int(value.handle,
+                                           tlang.int64.to_ir(builder))
+        uniform = builder.utlx_amd_readfirstlane([as_int])
+        _checked(uniform, "assume_uniform")
+        return tl.tensor(builder.create_int_to_ptr(uniform, ty.to_ir(builder)),
+                         ty)
+    if ty.is_int() and ty.primitive_bitwidth in (32, 64) or ty.is_fp32():
+        uniform = builder.utlx_amd_readfirstlane([value.handle])
+        _checked(uniform, "assume_uniform")
+        return tl.tensor(uniform, ty)
     return value
 
 
@@ -327,26 +461,68 @@ def amd_mfma_commit(value, preserve=None, _semantic=None):
 
 @tl.builtin
 def amd_sched_barrier(mask: tl.constexpr = 0, _semantic=None):
-    """Instruction-scheduling fence hint; emits nothing.
+    """Prevent AMD machine instructions from crossing this source boundary.
 
-    Not a workgroup barrier or memory fence in the fork either, so dropping
-    it changes instruction order only.
+    ``rocdl.sched.barrier``: a compiler scheduling marker, not a workgroup
+    barrier or a memory fence. ``mask`` lists the LLVM AMDGPU scheduling
+    classes that may cross it; ``mask=0`` blocks every class in both
+    directions. Emits nothing on other targets.
     """
     mask = _uw(mask)
     assert isinstance(mask, int), \
         f"mask must be a constexpr integer, got {type(mask).__name__}"
     assert 0 <= mask <= 0xFFF, \
         f"mask must use only AMD scheduling-class bits 0..11, got {mask:#x}"
+    if _is_amd(_semantic):
+        b = _semantic.builder
+        b.utlx_amd_sched_barrier([b.get_int32(mask)])
+
+
+@tl.builtin
+def amd_sched_group_barrier(mask: tl.constexpr,
+                            size: tl.constexpr,
+                            sync_id: tl.constexpr = 0,
+                            _semantic=None):
+    """Constrain the relative order of AMD instruction groups.
+
+    ``rocdl.sched.group.barrier``: markers with the same ``sync_id`` describe a
+    sequence of groups of up to ``size`` instructions of the scheduling classes
+    in ``mask`` (0x8 MFMA, 0x100 LDS reads, ...). Adds no synchronization. Do
+    not combine with ``amd_iglp_opt`` in one scheduling region. Emits nothing
+    on other targets.
+    """
+    mask, size, sync_id = (_uw(v) for v in (mask, size, sync_id))
+    for name, value in (("mask", mask), ("size", size), ("sync_id", sync_id)):
+        assert isinstance(value, int) and not isinstance(value, bool), \
+            f"{name} must be a constexpr integer"
+    assert 0 <= mask <= 0xFFF, \
+        f"mask must use only AMD scheduling-class bits 0..11, got {mask:#x}"
+    assert 0 <= size < 1 << 31 and 0 <= sync_id < 1 << 31
+    if _is_amd(_semantic):
+        b = _semantic.builder
+        b.utlx_amd_sched_group_barrier(
+            [b.get_int32(mask),
+             b.get_int32(size),
+             b.get_int32(sync_id)])
 
 
 @tl.builtin
 def amd_iglp_opt(variant: tl.constexpr, _semantic=None):
-    """``llvm.amdgcn.iglp.opt`` scheduling hint; emits nothing."""
+    """``llvm.amdgcn.iglp.opt`` scheduling hint (``rocdl.iglp.opt``).
+
+    Variants 0 and 1 interleave LDS and MFMA operations for small GEMMs;
+    2 and 3 interleave transcendental and MFMA operations for attention. At
+    most one per scheduling region, without sched barriers in that region.
+    Emits nothing on other targets.
+    """
     variant = _uw(variant)
     assert isinstance(variant, int) and not isinstance(variant, bool), \
         "variant must be a constexpr integer"
     assert 0 <= variant <= 3, \
         f"variant must be one of 0, 1, 2, or 3, got {variant}"
+    if _is_amd(_semantic):
+        b = _semantic.builder
+        b.utlx_amd_iglp_opt([b.get_int32(variant)])
 
 
 # --- wave-level control ---------------------------------------------------
@@ -359,13 +535,52 @@ def num_warps(_semantic=None):
 
 
 @jit
-def warp_any(pred):
-    """Whether any lane's predicate is true -- across the CTA, not one wave.
-
-    A CTA-wide vote is true whenever some wave's vote would be, so a guarded
-    region runs at least where the fork would run it.
-    """
+def _cta_any(pred):
     return tlang.max(pred.to(tlang.int32)) != 0
+
+
+@jit
+def _cta_all(pred):
+    return tlang.min(pred.to(tlang.int32)) != 0
+
+
+def _wave_vote(pred, kind, _semantic):
+    """tlx.wave_vote: ``kind`` 0 = any, 1 = all, over the executing wave."""
+    pred = _semantic.to_tensor(pred)
+    if pred.dtype != tl.int1:
+        pred = _semantic.not_equal(pred, _semantic.to_tensor(0))
+    b = _semantic.builder
+    handle = b.utlx_wave_vote([pred.handle, b.get_int32(kind)])
+    _checked(handle, "warp_any" if kind == 0 else "warp_all")
+    return tl.tensor(handle, tl.int1)
+
+
+@tl.builtin
+def warp_any(pred, _semantic=None, _generator=None):
+    """Whether any lane of the executing wavefront has a true predicate.
+
+    For a tensor predicate, each lane first ORs the elements it holds. The
+    result is uniform within a wavefront but may differ between wavefronts,
+    so an ``if`` on it must not need cross-wave synchronization; that is what
+    makes it a branch one wave takes or skips on its own (FlyDSL's lazy
+    softmax rescale). On AMD this is ``tlx.wave_vote``; elsewhere it falls
+    back to a CTA-wide vote, which is true whenever some wave's would be.
+    """
+    if _is_amd(_semantic):
+        return _wave_vote(pred, 0, _semantic)
+    return _generator.call_JitFunction(_cta_any, [pred], kwargs={})
+
+
+@tl.builtin
+def warp_all(pred, _semantic=None, _generator=None):
+    """Whether every lane of the executing wavefront has a true predicate.
+
+    The AND counterpart of ``warp_any``; elsewhere a CTA-wide vote, which is
+    false whenever some wave's would be.
+    """
+    if _is_amd(_semantic):
+        return _wave_vote(pred, 1, _semantic)
+    return _generator.call_JitFunction(_cta_all, [pred], kwargs={})
 
 
 @tl.builtin
@@ -378,11 +593,17 @@ def warp_predicate(predicate,
                    _generator=None):
     """``body(*inits, *args)`` where ``predicate`` holds, ``inits`` elsewhere.
 
-    The fork runs ``body`` under an EXEC mask and skips inactive waves. Here
-    every lane computes ``body`` and the carried values are selected per
-    element, which yields the same values: ``body`` must be straight-line and
-    free of cross-wave synchronization in the fork too. A tensor predicate
-    may cover a leading prefix of the carried shape (e.g. one per row).
+    ``body`` must be straight-line and free of cross-wave synchronization, as
+    on the fork. A tensor predicate may cover a leading prefix of the carried
+    shape (e.g. one per row).
+
+    On AMD the body runs under a branch on ``warp_any(predicate)``, so a
+    wavefront where no lane's predicate holds skips it, as the fork's EXEC-mask
+    lowering does. Within a wavefront that takes the branch, lanes whose
+    predicate is false keep ``inits`` through a per-element select; with
+    ``wave_uniform=True`` (the predicate is the same on every lane of a wave)
+    the body's values are used as they are. Elsewhere every lane computes
+    ``body`` and the carried values are selected per element.
     """
     if isinstance(inits, tl.tensor):
         inits = (inits, )
@@ -404,6 +625,15 @@ def warp_predicate(predicate,
     if not isinstance(_uw(wave_uniform), builtins.bool):
         raise TypeError("warp_predicate wave_uniform must be a bool")
 
+    wave_uniform = _uw(wave_uniform)
+    amd = _is_amd(_semantic)
+    builder = _semantic.builder
+    if amd:
+        vote = _wave_vote(predicate, 0, _semantic)
+        parent = builder.get_insertion_block()
+        body_block = builder.create_block()
+        builder.set_insertion_point_to_start(body_block)
+
     body_result = _generator.call_JitFunction(body, inits + args, kwargs={})
     if isinstance(body_result, tl.tensor):
         results = [body_result]
@@ -420,6 +650,10 @@ def warp_predicate(predicate,
     for index, (init, result) in enumerate(zip(inits, results)):
         if not isinstance(result, tl.tensor):
             raise TypeError(f"warp_predicate result {index} is not a tensor")
+        if amd and wave_uniform and \
+                result.handle.get_type() == init.handle.get_type():
+            merged.append(_keep_type(result.handle, init))
+            continue
         cond = predicate
         if cond.type.is_block():
             while len(cond.shape) < len(init.shape):
@@ -429,4 +663,20 @@ def warp_predicate(predicate,
                                                   [_uw(d) for d in init.shape])
         out = _semantic.where(cond, result, init)
         merged.append(_keep_type(out.handle, init))
-    return merged[0] if len(merged) == 1 else builtins.tuple(merged)
+    if not amd:
+        return merged[0] if len(merged) == 1 else builtins.tuple(merged)
+
+    handles = [m.handle for m in merged]
+    builder.set_insertion_point_to_end(parent)
+    if_op = builder.create_if_op([h.get_type() for h in handles], vote.handle,
+                                 True)
+    body_block.merge_block_before(if_op.get_then_block())
+    builder.set_insertion_point_to_end(if_op.get_then_block())
+    builder.create_yield_op(handles)
+    builder.set_insertion_point_to_end(if_op.get_else_block())
+    builder.create_yield_op([init.handle for init in inits])
+    builder.set_insertion_point_to_end(parent)
+    outs = [
+        _keep_type(if_op.get_result(i), init) for i, init in enumerate(inits)
+    ]
+    return outs[0] if len(outs) == 1 else builtins.tuple(outs)

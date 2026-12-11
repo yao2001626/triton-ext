@@ -21,9 +21,11 @@ __all__ = [
     "amd_scheduled_mfma",
     "amd_mfma_commit",
     "amd_sched_barrier",
+    "amd_sched_group_barrier",
     "amd_iglp_opt",
     "num_warps",
     "warp_any",
+    "warp_all",
     "warp_predicate",
     # types
     "layout",
@@ -394,7 +396,8 @@ from .amd_ops import (  # noqa: E402
     buffer_load_to_local, buffer_atomic_add, assert_same_layout, extract_slice,
     rematerialized_range, amd_register_resident, amd_register_class_anchor,
     assume_uniform, amd_scheduled_mfma, amd_mfma_commit, amd_sched_barrier,
-    amd_iglp_opt, num_warps, warp_any, warp_predicate,
+    amd_sched_group_barrier, amd_iglp_opt, num_warps, warp_any, warp_all,
+    warp_predicate,
 )
 
 from . import custom_stages  # noqa: E402
@@ -823,6 +826,7 @@ _patch_gluon_builder()
 PLUGIN_DIR = _compat.PLUGIN_DIR
 PLUGIN_LIBRARY = _compat.PLUGIN_LIBRARY
 _compat.register_plugin(PLUGIN_LIBRARY)
+_compat.install_runtime_flags()
 _compat.install_semantic_helpers()
 _compat.install_codegen_helpers()
 
